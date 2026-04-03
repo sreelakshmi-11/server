@@ -4,7 +4,6 @@ import https from "https";
 import http from "http";
 import express from "express";
 import cors from "cors";
-import { GoogleAuth } from "google-auth-library";
 import { connectDb } from "./db.js";
 import { register, login, verifyToken, verifyEmailAndRegister } from "./auth.js";
 import { tryOnCentralizedAI } from "./centralized-ai.js";
@@ -90,91 +89,10 @@ app.get("/auth/me", (req, res) => {
   });
 });
 
-const PROJECT_ID = process.env.GOOGLE_CLOUD_PROJECT;
-const REGION = process.env.GOOGLE_CLOUD_REGION || "us-central1";
-const MODEL_ID = "virtual-try-on-001";
-const TRYON_PROVIDER = (process.env.TRYON_PROVIDER || "vertex").toLowerCase();
+const TRYON_PROVIDER = (process.env.TRYON_PROVIDER || "centralized_ai").toLowerCase();
 const TRYON_DAILY_LIMIT = parseInt(process.env.TRYON_DAILY_LIMIT || "10", 10);
 
-function stripDataUrlPrefix(base64) {
-  if (typeof base64 !== "string") return "";
-  return base64.replace(/^data:image\/\w+;base64,/, "");
-}
-
-async function getAccessToken() {
-  const auth = new GoogleAuth({
-    scopes: ["https://www.googleapis.com/auth/cloud-platform"],
-  });
-  const client = await auth.getClient();
-  const tokenResponse = await client.getAccessToken();
-  if (!tokenResponse.token) {
-    throw new Error("Failed to obtain GCP access token");
-  }
-  return tokenResponse.token;
-}
-
-async function vertexVirtualTryOn(personBase64, garmentBase64) {
-  const token = await getAccessToken();
-  const url = `https://${REGION}-aiplatform.googleapis.com/v1/projects/${PROJECT_ID}/locations/${REGION}/publishers/google/models/${MODEL_ID}:predict`;
-
-  const body = {
-    instances: [
-      {
-        personImage: {
-          image: { bytesBase64Encoded: stripDataUrlPrefix(personBase64) },
-        },
-        productImages: [
-          {
-            image: { bytesBase64Encoded: stripDataUrlPrefix(garmentBase64) },
-          },
-        ],
-      },
-    ],
-    parameters: {
-      sampleCount: 1,
-      baseSteps: 32,
-    },
-  };
-
-  const res = await fetch(url, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(body),
-  });
-
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`Vertex API ${res.status}: ${errText}`);
-  }
-
-  const data = await res.json();
-  const prediction = data.predictions?.[0];
-  if (!prediction?.bytesBase64Encoded) {
-    throw new Error("Vertex API returned no image");
-  }
-
-  const mime = prediction.mimeType || "image/png";
-  return `data:${mime};base64,${prediction.bytesBase64Encoded}`;
-}
-
 async function runTryOn(person_image, garment_image, garment_type = "top") {
-  const useVertex =
-    TRYON_PROVIDER === "vertex" ||
-    (TRYON_PROVIDER === "vertex-first" && PROJECT_ID);
-
-  if (useVertex && PROJECT_ID) {
-    try {
-      const image = await vertexVirtualTryOn(person_image, garment_image);
-      return { image, provider: "vertex" };
-    } catch (err) {
-      if (TRYON_PROVIDER === "vertex") throw err;
-      console.warn("[Try-on server] Vertex failed, falling back to Centralized AI:", err.message);
-    }
-  }
-
   const image = await tryOnCentralizedAI(
     person_image,
     garment_image,
@@ -304,9 +222,6 @@ const server =
       console.log(`[Try-on server] MongoDB rate limit: ${TRYON_DAILY_LIMIT} per email per day`);
     } else {
       console.warn("[Try-on server] MongoDB not connected — rate limiting disabled");
-    }
-    if (!PROJECT_ID && TRYON_PROVIDER !== "centralized_ai") {
-      console.warn("[Try-on server] GOOGLE_CLOUD_PROJECT not set — Vertex will fail");
     }
     if (!process.env.CENTRALIZED_AI_URL && TRYON_PROVIDER !== "vertex") {
       console.warn("[Try-on server] CENTRALIZED_AI_URL not set — Centralized AI will fail");
